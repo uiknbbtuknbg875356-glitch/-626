@@ -34,8 +34,14 @@ function shown(){
 ['search','sort','zero'].forEach(id=>el(id).addEventListener(id==='search'?'input':'change',shown));
 fetch('./results.json?t='+Date.now(),{cache:'no-store'}).then(r=>{if(!r.ok)throw new Error('尚无扫描文件');return r.json()}).then(r=>{
  report=r;stocks=r.stocks||[];
- el('metrics').innerHTML='<div class="metric"><b>'+r.count+'</b><span>匹配股票</span></div><div class="metric"><b>'+r.stock_count_scanned+'</b><span>已扫描股票</span></div><div class="metric"><b>'+safe(stocks.length?stocks[0].last_bar_month:'—')+'</b><span>月线数据日期</span></div><div class="metric"><b>'+r.failed_count+'</b><span>请求异常</span></div>';
- el('notice').textContent=(r.is_full_market_run?'全市场扫描':'仅调试样本，非全市场')+'；报告生成（北京时间）：'+r.generated_at_china+'。注意：不包含尚未完结月线。';
+ const now=new Date();
+ const parts=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit'}).formatToParts(now);
+ const year=Number(parts.find(p=>p.type==='year').value), month=Number(parts.find(p=>p.type==='month').value);
+ const expected=new Date(Date.UTC(year,month-2,1)).toISOString().slice(0,7);
+ const covered=r.last_completed_month||(stocks.length?stocks.map(s=>s.last_bar_month).sort()[0]:'');
+ const stale=!covered||covered<expected;
+ el('metrics').innerHTML='<div class="metric"><b>'+r.count+'</b><span>匹配股票</span></div><div class="metric"><b>'+r.stock_count_scanned+'</b><span>已扫描股票</span></div><div class="metric"><b>'+safe(covered||'—')+'</b><span>月线数据日期</span></div><div class="metric"><b>'+r.failed_count+'</b><span>请求异常</span></div>';
+ el('notice').textContent=(r.is_full_market_run?'全市场扫描':'仅调试样本，非全市场')+'；报告生成（北京时间）：'+r.generated_at_china+'。'+(stale?'尚未更新到 '+expected+' 的完整月线，下方名单是旧结果。':'不包含尚未完结月线。');
  el('meta').textContent=r.indicator+'；'+r.price_adjustment+'；'+r.scope+'。'+(r.warnings||[]).join(' ');
  el('csv').hidden=false;shown();
 }).catch(e=>{el('notice').textContent='报告暂不可用：'+e.message+'。请先成功运行GitHub Actions扫描，并启用GitHub Pages。'});

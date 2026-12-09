@@ -5,8 +5,9 @@ import json
 import logging
 import math
 import re
+import signal
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -19,13 +20,85 @@ LOG = logging.getLogger("screen")
 SH = ("600", "601", "603", "605", "688", "689")
 SZ = ("000", "001", "002", "003", "300", "301")
 
+class BaoStockError(RuntimeError):
+    def __init__(self, result):
+        self.code = str(result.error_code)
+        self.detail = str(result.error_msg)
+        super().__init__(f"BaoStock: {self.code} {self.detail}")
+
+    @property
+    def retryable(self):
+        return (self.code.startswith("100020") or self.code == "10001001"
+                or any(x in self.detail for x in ("网络", "连接", "超时", "未登录", "请先登录")))
+
+
+class BaoStockTimeout(BaseException):
+    """Escape the SDK's catch-all network handler, including an EOF receive loop."""
+
+
+def with_deadline(operation, *args, seconds=35):
+    # The scanner runs on the Linux Actions runner's main thread.
+    if not hasattr(signal, "setitimer"):
+        return operation(*args)
+
+    def timed_out(_signum, _frame):
+        raise BaoStockTimeout("BaoStock request timed out")
+
+    previous = signal.signal(signal.SIGALRM, timed_out)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        return operation(*args)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def checked(result):
+    if str(result.error_code) != "0":
+        raise BaoStockError(result)
+    return result
+
+
 def rows(result):
-    if result.error_code != "0":
-        raise RuntimeError(f"BaoStock: {result.error_code} {result.error_msg}")
+    checked(result)
     out = []
     while result.next():
         out.append(dict(zip(result.fields, result.get_row_data())))
+    checked(result)  # BaoStock can fail while advancing to a new page.
     return out
+
+
+class MarketSession:
+    def __init__(self):
+        self.connected = False
+
+    def close(self):
+        if self.connected:
+            self.connected = False
+            try:
+                with_deadline(bs.logout, seconds=3)
+            except (OSError, BaoStockError, BaoStockTimeout, ValueError, IndexError):
+                LOG.debug("Error closing BaoStock session", exc_info=True)
+
+    def call(self, operation, *args):
+        for attempt in range(4):
+            try:
+                if not self.connected:
+                    checked(with_deadline(bs.login))
+                    self.connected = True
+                return with_deadline(operation, *args)
+            except (OSError, BaoStockError, BaoStockTimeout) as exc:
+                if isinstance(exc, BaoStockError) and not exc.retryable:
+                    raise
+                self.close()
+                if attempt == 3:
+                    raise RuntimeError("BaoStock 多次重连仍失败，保留上一份报告") from exc
+                LOG.warning("BaoStock 连接异常，准备重连 (%s/3): %s", attempt + 1, exc)
+                time.sleep(2 ** attempt)
+
+
+def last_completed_month(now):
+    return (now.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
 
 def is_a_share(code):
     if re.fullmatch(r"sh\.\d{6}", code):
@@ -66,7 +139,7 @@ def monthly_bars(code, now):
                 bars.append({"date": r["date"], "close": c})
         except (TypeError, ValueError, KeyError):
             continue
-    return bars
+    return sorted(bars, key=lambda bar: bar["date"])
 
 def macd_signal(bars):
     if len(bars) < 40:
@@ -104,33 +177,43 @@ def macd_signal(bars):
 
 def scan(max_stocks=0, delay=0.0):
     now = datetime.now(ZoneInfo("Asia/Shanghai"))
-    lg = bs.login()
-    if lg.error_code != "0":
-        raise RuntimeError(f"BaoStock login failed: {lg.error_msg}")
+    target_month = last_completed_month(now)
+    session = MarketSession()
     try:
-        stocklist = universe()
+        stocklist = session.call(universe)
         total = len(stocklist)
         if max_stocks:
             stocklist = stocklist[:max_stocks]
-        matches, failures, data_count = [], [], 0
+        matches, failures = [], []
+        request_count = data_count = fresh_count = 0
         for k, stock in enumerate(stocklist, 1):
             try:
-                bars = monthly_bars(stock["code"], now)
-                if len(bars) >= 40:
-                    data_count += 1
-                result = macd_signal(bars)
-                if result:
-                    matches.append({**stock, "symbol": stock["code"][3:], **result})
-            except Exception as exc:
+                bars = session.call(monthly_bars, stock["code"], now)
+            except BaoStockError as exc:
                 failures.append({"code": stock["code"], "error": str(exc)[:150]})
                 if len(failures) <= 10:
                     LOG.warning("Query failed for %s: %s", stock["code"], exc)
+            else:
+                request_count += 1
+                if len(bars) >= 40:
+                    data_count += 1
+                    if bars[-1]["date"][:7] == target_month:
+                        fresh_count += 1
+                        result = macd_signal(bars)
+                        if result:
+                            matches.append({**stock, "symbol": stock["code"][3:], **result})
             if k % 100 == 0:
                 LOG.info("Processed %s/%s, matches %s, errors %s", k, len(stocklist), len(matches), len(failures))
             if delay:
                 time.sleep(delay)
-        if data_count < max(1, int(len(stocklist) * .80)):
+        minimum = max(1, (len(stocklist) * 80 + 99) // 100)
+        if data_count < minimum:
             raise RuntimeError(f"数据覆盖不足 {data_count}/{len(stocklist)}，拒绝发布")
+        if fresh_count < minimum:
+            raise RuntimeError(
+                f"{target_month} 完整月线覆盖不足 {fresh_count}/{len(stocklist)}"
+                f"（40根以上历史 {data_count}），拒绝发布"
+            )
         matches.sort(key=lambda x: (-x["technical_score"], x["months_since_cross"], x["code"]))
         return {
             "generated_at_china": now.strftime("%Y-%m-%d %H:%M:%S"),
@@ -143,6 +226,9 @@ def scan(max_stocks=0, delay=0.0):
             "universe_size": total,
             "stock_count_scanned": len(stocklist),
             "monthly_data_count": data_count,
+            "successful_requests": request_count,
+            "last_completed_month": target_month,
+            "current_month_data_count": fresh_count,
             "failed_count": len(failures),
             "failed_sample": failures[:25],
             "count": len(matches),
@@ -150,7 +236,7 @@ def scan(max_stocks=0, delay=0.0):
             "warnings": ["仅技术面观察排序，未筛盈利、估值、国资背景、社保持仓。", "不能把金叉当作买入建议。"],
         }
     finally:
-        bs.logout()
+        session.close()
 
 def main():
     parser = argparse.ArgumentParser()
@@ -161,11 +247,12 @@ def main():
         parser.error("max-stocks和delay必须非负")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     report = scan(args.max_stocks, args.delay)
-    OUT.parent.mkdir(parents=True, exist_ok=True)
-    tmp = OUT.with_suffix(".tmp")
+    output = OUT if args.max_stocks == 0 else ROOT / "sample-results.json"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    tmp = output.with_suffix(".tmp")
     tmp.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(OUT)
-    LOG.info("Saved %s matches: %s", report["count"], OUT)
+    tmp.replace(output)
+    LOG.info("Saved %s matches: %s", report["count"], output)
 
 if __name__ == "__main__":
     main()
