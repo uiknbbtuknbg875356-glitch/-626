@@ -1,0 +1,104 @@
+name: Monthly MACD source diagnostics (no publish)
+on:
+  push:
+    branches: [diagnostics/monthly-macd-20261210]
+    paths: ['.github/workflows/macd-source-check.yml']
+permissions:
+  contents: read
+jobs:
+  official_rosters:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements.txt akshare
+      - name: Test Shanghai and Shenzhen exchange roster adapters
+        run: |
+          timeout 120 python -u - <<'PY'
+          import akshare as ak
+          from screener import available_name, is_a_share
+          import pandas as pd
+          from collections import Counter
+          import traceback
+          seen = set()
+          counts = Counter()
+          failed = False
+          sources = [
+              ("沪市主板", "sh", lambda: ak.stock_info_sh_name_code(symbol="主板A股")),
+              ("科创板", "sh", lambda: ak.stock_info_sh_name_code(symbol="科创板")),
+              ("深市A股", "sz", lambda: ak.stock_info_sz_name_code(symbol="A股列表")),
+          ]
+          for label, prefix, read in sources:
+              try:
+                  df = read()
+                  print(label, len(df), list(df.columns), flush=True)
+                  if prefix == "sh":
+                      code_col, name_col, date_col = "证券代码", "证券简称", "上市日期"
+                  else:
+                      code_col, name_col, date_col = "A股代码", "A股简称", "A股上市日期"
+                  for _, row in df.iterrows():
+                      raw = str(row[code_col]).strip().removesuffix(".0")
+                      if not raw.isdigit() or len(raw) > 6:
+                          continue
+                      code = prefix + "." + raw.zfill(6)
+                      name = row[name_col]
+                      listed = pd.to_datetime(row[date_col], errors="coerce")
+                      if (code in seen or not is_a_share(code) or not pd.notna(name)
+                          or not available_name(str(name)) or pd.isna(listed)
+                          or listed > pd.Timestamp("2026-11-30")):
+                          continue
+                      seen.add(code)
+                      board = ("STAR" if code[3:6] in ("688", "689") else "SH_MAIN") if prefix == "sh" else ("CHINEXT" if code[3:6] in ("300", "301") else "SZ_MAIN")
+                      counts[board] += 1
+              except Exception:
+                  traceback.print_exc()
+                  failed = True
+          print("BOARD COUNTS", dict(counts), "total", len(seen))
+          minima = {"SH_MAIN": 1500, "STAR": 500, "SZ_MAIN": 1200, "CHINEXT": 1100}
+          if failed or not 4750 <= len(seen) <= 5350 or any(counts[k] < v for k, v in minima.items()):
+              raise SystemExit("Incomplete roster; diagnostic thresholds not met")
+          PY
+  baostock_history:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements.txt
+      - name: Test November forward-adjusted monthly bars across boards
+        run: |
+          python -u - <<'PY'
+          from datetime import datetime
+          from screener import MarketSession, monthly_bars
+          import logging
+          logging.basicConfig(level=logging.INFO)
+          sample = {
+              "SH_MAIN": ("sh.600000", "sh.600036", "sh.600519"),
+              "STAR": ("sh.688008", "sh.688111", "sh.688981"),
+              "SZ_MAIN": ("sz.000001", "sz.000333", "sz.002594"),
+              "CHINEXT": ("sz.300015", "sz.300059", "sz.300750"),
+          }
+          good = {}
+          s = MarketSession()
+          try:
+              for board, codes in sample.items():
+                  good[board] = 0
+                  for code in codes:
+                      try:
+                          bars = s.call(monthly_bars, code, datetime(2026, 12, 10))
+                          ok = len(bars) >= 40 and bars[-1]["date"][:7] == "2026-11"
+                          print(board, code, len(bars), bars[-1] if bars else None, ok, flush=True)
+                          good[board] += ok
+                      except Exception as e:
+                          print(board, code, type(e).__name__, e, flush=True)
+          finally:
+              s.close()
+          print("FRESH COUNTS", good, flush=True)
+          if any(v < 2 for v in good.values()) or sum(good.values()) < 10:
+              raise SystemExit("Fresh-month sample did not pass. No publication was attempted.")
+          PY
