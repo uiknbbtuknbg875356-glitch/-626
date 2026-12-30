@@ -6,19 +6,38 @@ import logging
 import math
 import re
 import signal
+import socket
 import time
+import urllib.error
+import urllib.request
+import zlib
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import baostock as bs
+import baostock.common.contants as cons
+import baostock.common.context as context
+import baostock.util.socketutil as sockutil
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parent
 OUT = ROOT / "docs" / "results.json"
+UNIVERSE_CACHE = ROOT / "status" / "universe.json"
 LOG = logging.getLogger("screen")
 SH = ("600", "601", "603", "605", "688", "689")
 SZ = ("000", "001", "002", "003", "300", "301")
+MIN_UNIVERSE = 4000
+BAOSTOCK_RECV_TIMEOUT = 25
+UNIVERSE_DEADLINE = 180
+BAR_DEADLINE = 45
+LOGIN_DEADLINE = 25
+SINA_PAGE_SIZE = 80
+HTTP_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (compatible; monthly-macd-scanner/1.0)",
+    "Referer": "https://finance.sina.com.cn",
+}
+
 
 class BaoStockError(RuntimeError):
     def __init__(self, result):
@@ -29,7 +48,8 @@ class BaoStockError(RuntimeError):
     @property
     def retryable(self):
         return (self.code.startswith("100020") or self.code == "10001001"
-                or any(x in self.detail for x in ("网络", "连接", "超时", "未登录", "请先登录")))
+                or any(x in self.detail for x in (
+                    "网络", "连接", "超时", "未登录", "请先登录", "分页", "接收", "解码")))
 
 
 class BaoStockTimeout(BaseException):
@@ -65,7 +85,77 @@ def rows(result):
     while result.next():
         out.append(dict(zip(result.fields, result.get_row_data())))
     checked(result)  # BaoStock can fail while advancing to a new page.
+    per_page = int(getattr(result, "per_page_count", 0) or 0)
+    last_page = getattr(result, "data", None) or []
+    # next() returns False on a dropped page without always flipping error_code.
+    if per_page and len(last_page) >= per_page:
+        raise BaoStockError(type("R", (), {
+            "error_code": "10002007",
+            "error_msg": "分页中断，结果不完整",
+        })())
     return out
+
+
+def _decode_baostock_message(receive):
+    if not receive:
+        return None
+    head_bytes = receive[0:cons.MESSAGE_HEADER_LENGTH]
+    head_str = bytes.decode(head_bytes)
+    head_arr = head_str.split(cons.MESSAGE_SPLIT)
+    if len(head_arr) < 3:
+        raise ValueError("BaoStock message header truncated")
+    if head_arr[1] in cons.COMPRESSED_MESSAGE_TYPE_TUPLE:
+        head_inner_length = int(head_arr[2])
+        body = receive[cons.MESSAGE_HEADER_LENGTH:cons.MESSAGE_HEADER_LENGTH + head_inner_length]
+        return head_str + bytes.decode(zlib.decompress(body))
+    return bytes.decode(receive)
+
+
+def hardened_send_msg(msg):
+    """Replace BaoStock's recv loop, which busy-spins forever on a closed socket."""
+    default_socket = getattr(context, "default_socket", None)
+    if default_socket is None:
+        print("you don't login.")
+        return None
+    try:
+        default_socket.settimeout(BAOSTOCK_RECV_TIMEOUT)
+        default_socket.sendall(bytes(msg + "\n", encoding="utf-8"))
+        receive = b""
+        deadline = time.monotonic() + max(BAOSTOCK_RECV_TIMEOUT * 3, 60)
+        while True:
+            if time.monotonic() > deadline:
+                raise TimeoutError("BaoStock receive deadline exceeded")
+            recv = default_socket.recv(8192)
+            if not recv:
+                raise ConnectionError("BaoStock server closed the connection")
+            receive += recv
+            if receive[-13:] == b"<![CDATA[]]>\n":
+                break
+        return _decode_baostock_message(receive)
+    except Exception as ex:
+        print(ex)
+        print("接收数据异常，请稍后再试。")
+        return None
+
+
+def install_baostock_socket_hardening():
+    if getattr(sockutil, "_hardened", False):
+        return
+    original_connect = sockutil.SocketUtil.connect
+
+    def connect(self, api_key):
+        original_connect(self, api_key)
+        default_socket = getattr(context, "default_socket", None)
+        if default_socket is not None:
+            try:
+                default_socket.settimeout(BAOSTOCK_RECV_TIMEOUT)
+                default_socket.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            except OSError:
+                LOG.debug("Unable to set BaoStock socket options", exc_info=True)
+
+    sockutil.SocketUtil.connect = connect
+    sockutil.send_msg = hardened_send_msg
+    sockutil._hardened = True
 
 
 class MarketSession:
@@ -79,22 +169,32 @@ class MarketSession:
                 with_deadline(bs.logout, seconds=3)
             except (OSError, BaoStockError, BaoStockTimeout, ValueError, IndexError):
                 LOG.debug("Error closing BaoStock session", exc_info=True)
+            default_socket = getattr(context, "default_socket", None)
+            if default_socket is not None:
+                try:
+                    default_socket.close()
+                except OSError:
+                    pass
+                try:
+                    delattr(context, "default_socket")
+                except Exception:
+                    pass
 
-    def call(self, operation, *args):
-        for attempt in range(4):
+    def call(self, operation, *args, seconds=35, attempts=4):
+        for attempt in range(attempts):
             try:
                 if not self.connected:
-                    checked(with_deadline(bs.login))
+                    checked(with_deadline(bs.login, seconds=LOGIN_DEADLINE))
                     self.connected = True
-                return with_deadline(operation, *args)
+                return with_deadline(operation, *args, seconds=seconds)
             except (OSError, BaoStockError, BaoStockTimeout) as exc:
                 if isinstance(exc, BaoStockError) and not exc.retryable:
                     raise
                 self.close()
-                if attempt == 3:
+                if attempt == attempts - 1:
                     raise RuntimeError("BaoStock 多次重连仍失败，保留上一份报告") from exc
-                LOG.warning("BaoStock 连接异常，准备重连 (%s/3): %s", attempt + 1, exc)
-                time.sleep(2 ** attempt)
+                LOG.warning("BaoStock 连接异常，准备重连 (%s/%s): %s", attempt + 1, attempts - 1, exc)
+                time.sleep(min(8, 2 ** attempt))
 
 
 def last_completed_month(now):
@@ -111,17 +211,107 @@ def available_name(name):
     s = name.strip().upper().replace(" ", "")
     return bool(s) and not s.startswith(("ST", "*ST")) and "退" not in s
 
-def universe():
-    u = [
-        {"code": r["code"], "name": r["code_name"]}
-        for r in rows(bs.query_stock_basic())
+def normalize_universe(rows_in):
+    seen = {}
+    for row in rows_in:
+        code = str(row.get("code", "")).strip()
+        name = str(row.get("name", "")).strip()
+        if is_a_share(code) and available_name(name):
+            seen[code] = {"code": code, "name": name}
+    return sorted(seen.values(), key=lambda x: x["code"])
+
+def require_universe(stocklist, source):
+    if len(stocklist) < MIN_UNIVERSE:
+        raise RuntimeError(f"{source} 证券池不足：{len(stocklist)}，终止发布")
+    return stocklist
+
+def baostock_universe():
+    raw = rows(bs.query_stock_basic())
+    stocklist = normalize_universe(
+        {"code": r.get("code", ""), "name": r.get("code_name", "")}
+        for r in raw
         if r.get("type") == "1" and r.get("status") == "1"
-        and is_a_share(r.get("code", ""))
-        and available_name(r.get("code_name", ""))
-    ]
-    if len(u) < 100:
-        raise RuntimeError(f"证券池不足：{len(u)}，终止发布")
-    return sorted(u, key=lambda x: x["code"])
+    )
+    return require_universe(stocklist, "BaoStock")
+
+def http_json(url, timeout=20):
+    request = urllib.request.Request(url, headers=HTTP_HEADERS)
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+def sina_universe():
+    stocklist = []
+    page = 1
+    while page <= 120:
+        url = (
+            "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+            f"Market_Center.getHQNodeData?page={page}&num={SINA_PAGE_SIZE}"
+            "&sort=symbol&asc=1&node=hs_a"
+        )
+        last_error = None
+        chunk = None
+        for attempt in range(4):
+            try:
+                chunk = http_json(url)
+                last_error = None
+                break
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+                last_error = exc
+                time.sleep(1 + attempt)
+        if last_error:
+            raise RuntimeError(f"新浪证券池请求失败: {last_error}") from last_error
+        if not chunk:
+            break
+        for row in chunk:
+            symbol = str(row.get("symbol", "")).strip().lower()
+            if len(symbol) < 8:
+                continue
+            stocklist.append({"code": f"{symbol[:2]}.{symbol[2:]}", "name": row.get("name", "")})
+        if len(chunk) < SINA_PAGE_SIZE:
+            break
+        page += 1
+    return require_universe(normalize_universe(stocklist), "Sina")
+
+def load_cached_universe():
+    if not UNIVERSE_CACHE.exists():
+        raise RuntimeError("没有可用的证券池缓存")
+    payload = json.loads(UNIVERSE_CACHE.read_text(encoding="utf-8"))
+    stocklist = normalize_universe(payload.get("stocks") or [])
+    return require_universe(stocklist, "缓存")
+
+def save_universe_cache(stocklist, source):
+    UNIVERSE_CACHE.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "saved_at_china": datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M:%S"),
+        "source": source,
+        "count": len(stocklist),
+        "stocks": stocklist,
+    }
+    tmp = UNIVERSE_CACHE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(UNIVERSE_CACHE)
+
+def resolve_universe(session=None):
+    if session is not None:
+        try:
+            stocklist = session.call(baostock_universe, seconds=UNIVERSE_DEADLINE, attempts=5)
+            LOG.info("Universe from BaoStock: %s", len(stocklist))
+            return stocklist, "BaoStock"
+        except Exception as exc:
+            LOG.warning("BaoStock universe failed, trying fallback: %s", exc)
+    try:
+        stocklist = sina_universe()
+        LOG.info("Universe from Sina: %s", len(stocklist))
+        return stocklist, "Sina"
+    except Exception as exc:
+        LOG.warning("Sina universe failed, trying cache: %s", exc)
+    stocklist = load_cached_universe()
+    LOG.info("Universe from cache: %s", len(stocklist))
+    return stocklist, "cache"
+
+def universe(session=None):
+    stocklist, _source = resolve_universe(session)
+    return stocklist
 
 def monthly_bars(code, now):
     rs = bs.query_history_k_data_plus(
@@ -176,20 +366,25 @@ def macd_signal(bars):
     }
 
 def scan(max_stocks=0, delay=0.0):
+    install_baostock_socket_hardening()
     now = datetime.now(ZoneInfo("Asia/Shanghai"))
     target_month = last_completed_month(now)
     session = MarketSession()
     try:
-        stocklist = session.call(universe)
+        stocklist, universe_source = resolve_universe(session)
         total = len(stocklist)
         if max_stocks:
             stocklist = stocklist[:max_stocks]
+        elif total >= MIN_UNIVERSE:
+            save_universe_cache(stocklist, universe_source)
         matches, failures = [], []
         request_count = data_count = fresh_count = 0
         for k, stock in enumerate(stocklist, 1):
+            if k > 1 and (k - 1) % 250 == 0:
+                session.close()
             try:
-                bars = session.call(monthly_bars, stock["code"], now)
-            except BaoStockError as exc:
+                bars = session.call(monthly_bars, stock["code"], now, seconds=BAR_DEADLINE, attempts=5)
+            except (BaoStockError, RuntimeError) as exc:
                 failures.append({"code": stock["code"], "error": str(exc)[:150]})
                 if len(failures) <= 10:
                     LOG.warning("Query failed for %s: %s", stock["code"], exc)
@@ -215,13 +410,17 @@ def scan(max_stocks=0, delay=0.0):
                 f"（40根以上历史 {data_count}），拒绝发布"
             )
         matches.sort(key=lambda x: (-x["technical_score"], x["months_since_cross"], x["code"]))
+        source_note = "BaoStock前复权；与其他软件可能有差异"
+        if universe_source != "BaoStock":
+            source_note += f"；证券池来自{universe_source}"
         return {
             "generated_at_china": now.strftime("%Y-%m-%d %H:%M:%S"),
             "effective_date": now.strftime("%Y-%m-%d"),
             "scope": "沪深A股（不含北交所），剔除ST及退市名称",
             "indicator": "月MACD(10,22,8)，最近3个已完成月线确认金叉且DIF>DEA",
             "macd_parameters": {"fast": 10, "slow": 22, "signal": 8},
-            "price_adjustment": "BaoStock前复权；与其他软件可能有差异",
+            "price_adjustment": source_note,
+            "universe_source": universe_source,
             "is_full_market_run": max_stocks == 0,
             "universe_size": total,
             "stock_count_scanned": len(stocklist),
